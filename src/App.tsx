@@ -13,6 +13,7 @@ import { FrameworkPage } from './pages/FrameworkPage';
 import { TeachingMethodologyPage } from './pages/TeachingMethodologyPage';
 import { StudentBenefitsPage } from './pages/StudentBenefitsPage';
 import { ReviewsPage } from './pages/ReviewsPage';
+import { AdminReviewsPage } from './pages/AdminReviewsPage';
 import { SourcesPage } from './pages/SourcesPage';
 import { AboutPage } from './pages/AboutPage';
 
@@ -52,6 +53,7 @@ export function App() {
           <Route path="/teaching-methodology" element={<TeachingMethodologyPage />} />
           <Route path="/student-benefits" element={<StudentBenefitsPage />} />
           <Route path="/reviews" element={<ReviewsPage />} />
+          <Route path="/admin/reviews" element={<AdminReviewsPage />} />
           <Route path="/sources" element={<SourcesPage />} />
           <Route path="/about" element={<AboutPage />} />
           <Route path="*" element={<NotFoundPage />} />

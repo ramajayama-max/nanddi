@@ -1,14 +1,23 @@
+import type { Session } from '@supabase/supabase-js';
+import {
+  getSubmitReviewEndpoint,
+  getSupabaseClient,
+  getSupabasePublishableKey,
+  isSupabaseConfigured,
+  supabase,
+} from '../lib/supabase';
+
 /**
- * Backend-ready Review Service Abstraction
+ * Supabase-Backed Review Service
  * ---------------------------------------------------------------------------
- * Currently runs in STATIC mode with zero fake published reviews and NO
- * backend database connection.
- *
- * Designed so a future backend (PostgreSQL, Supabase, Neon, or a REST API)
- * can be plugged in by replacing the adapter implementation without
- * rebuilding the UI components.
- *
- * IMPORTANT: Never store admin credentials or database secrets in frontend code.
+ * - Public reads return ONLY approved anonymous reviews & aggregate stats.
+ * - Student submissions go exclusively through the `submit-review` Edge Function
+ *   (strictly anonymous, no student login, server-verified Turnstile, atomic
+ *   database-backed rate limiting).
+ * - Admin operations go exclusively through SECURITY DEFINER RPCs guarded by
+ *   private.is_admin() inside PostgreSQL.
+ * - Never labels anonymous submissions as "Verified Student".
+ * - Never stores secrets or admin credentials in frontend code.
  */
 
 export type ReviewCategory =
@@ -19,132 +28,72 @@ export type ReviewCategory =
   | 'Teaching Methodology'
   | 'Overall Event Experience';
 
-export type ReviewVerificationStatus =
-  | 'verified_student'
-  | 'pending_moderation'
-  | 'local_draft_only';
+export type ReviewModerationStatus = 'pending' | 'approved' | 'rejected';
 
-export interface StudentReview {
+export interface PublicReview {
   id: string;
-  displayName: string; // "Anonymous Student" when isAnonymous is true
-  isAnonymous: boolean;
   department: string;
   academicYear: string;
   category: ReviewCategory;
   rating: 1 | 2 | 3 | 4 | 5;
   feedback: string;
   createdAt: string;
-  verificationStatus: ReviewVerificationStatus;
+}
+
+export interface AdminReview extends PublicReview {
+  status: ReviewModerationStatus;
+  moderationNote: string | null;
+  moderatedBy: string | null;
+  moderatedAt: string | null;
+  updatedAt: string;
+}
+
+export interface ModerationAuditEntry {
+  id: number;
+  reviewId: string;
+  action: 'approved' | 'rejected' | 'reopened' | 'note_updated' | 'deleted';
+  previousStatus: ReviewModerationStatus | null;
+  newStatus: ReviewModerationStatus | null;
+  department: string;
+  academicYear: string;
+  category: ReviewCategory;
+  rating: number;
+  moderationNote: string | null;
+  actorUserId: string | null;
+  createdAt: string;
 }
 
 export interface ReviewSubmissionInput {
-  name?: string;
-  isAnonymous: boolean;
   department: string;
   academicYear: string;
   category: ReviewCategory;
   rating: 1 | 2 | 3 | 4 | 5;
   feedback: string;
-  consentGiven: boolean;
+  turnstileToken: string;
+  website?: string; // invisible honeypot
+}
+
+export interface ReviewSubmissionResult {
+  ok: boolean;
+  id?: string;
+  status?: 'pending';
+  message?: string;
+  error?: string;
+  code?: string;
+  retryAfterSeconds?: number;
 }
 
 export interface ReviewQueryOptions {
   category?: ReviewCategory | 'All';
   sortBy?: 'newest' | 'highest' | 'lowest';
+  limit?: number;
+  offset?: number;
 }
 
 export interface ReviewStats {
   publishedCount: number;
   averageRating: number | null;
 }
-
-export interface ReviewServiceAdapter {
-  mode: 'static-local-preview' | 'remote-api';
-  listPublishedReviews(options?: ReviewQueryOptions): Promise<StudentReview[]>;
-  getStats(): Promise<ReviewStats>;
-  listLocalDrafts(): StudentReview[];
-  saveLocalDraft(input: ReviewSubmissionInput): StudentReview;
-  deleteLocalDraft(id: string): void;
-  clearLocalDrafts(): void;
-}
-
-const LOCAL_DRAFT_STORAGE_KEY = 'mec_portal_local_review_drafts_v1';
-
-function readDraftsFromStorage(): StudentReview[] {
-  try {
-    const raw = window.localStorage.getItem(LOCAL_DRAFT_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeDraftsToStorage(drafts: StudentReview[]): void {
-  try {
-    window.localStorage.setItem(LOCAL_DRAFT_STORAGE_KEY, JSON.stringify(drafts));
-  } catch {
-    // Ignore storage quota or privacy-mode errors gracefully
-  }
-}
-
-/**
- * Default static adapter — strictly returns zero published reviews.
- * Local drafts are explicitly tagged 'local_draft_only' and remain on-device only.
- */
-export const reviewService: ReviewServiceAdapter = {
-  mode: 'static-local-preview',
-
-  async listPublishedReviews(): Promise<StudentReview[]> {
-    // Intentionally empty in static phase. No fabricated reviews.
-    return [];
-  },
-
-  async getStats(): Promise<ReviewStats> {
-    return { publishedCount: 0, averageRating: null };
-  },
-
-  listLocalDrafts(): StudentReview[] {
-    return readDraftsFromStorage();
-  },
-
-  saveLocalDraft(input: ReviewSubmissionInput): StudentReview {
-    const drafts = readDraftsFromStorage();
-    const displayName = input.isAnonymous
-      ? 'Anonymous Student'
-      : input.name?.trim() || 'Student';
-
-    const draft: StudentReview = {
-      id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      displayName,
-      isAnonymous: input.isAnonymous,
-      department: input.department.trim(),
-      academicYear: input.academicYear.trim(),
-      category: input.category,
-      rating: input.rating,
-      feedback: input.feedback.trim(),
-      createdAt: new Date().toISOString(),
-      verificationStatus: 'local_draft_only',
-    };
-
-    writeDraftsToStorage([draft, ...drafts]);
-    return draft;
-  },
-
-  deleteLocalDraft(id: string): void {
-    const next = readDraftsFromStorage().filter((d) => d.id !== id);
-    writeDraftsToStorage(next);
-  },
-
-  clearLocalDrafts(): void {
-    try {
-      window.localStorage.removeItem(LOCAL_DRAFT_STORAGE_KEY);
-    } catch {
-      // Ignore
-    }
-  },
-};
 
 export const REVIEW_CATEGORIES: ReviewCategory[] = [
   'Naandi Foundation',
@@ -170,3 +119,351 @@ export const MEC_DEPARTMENTS: string[] = [
   'B.Tech. Information Technology',
   'M.E. / MBA / MCA / Ph.D.',
 ];
+
+export const ACADEMIC_YEARS: string[] = [
+  'I Year',
+  'II Year',
+  'III Year',
+  'IV Year',
+  'PG / Alumni',
+];
+
+export const MIN_FEEDBACK_LENGTH = 15;
+export const MAX_FEEDBACK_LENGTH = 2000;
+export const MAX_MODERATION_NOTE_LENGTH = 500;
+
+interface RawPublicReviewRow {
+  id: string;
+  department: string;
+  academic_year: string;
+  category: ReviewCategory;
+  rating: number;
+  feedback: string;
+  created_at: string;
+}
+
+interface RawAdminReviewRow extends RawPublicReviewRow {
+  status: ReviewModerationStatus;
+  moderation_note: string | null;
+  moderated_by: string | null;
+  moderated_at: string | null;
+  updated_at: string;
+}
+
+interface RawAuditRow {
+  id: number;
+  review_id: string;
+  action: ModerationAuditEntry['action'];
+  previous_status: ReviewModerationStatus | null;
+  new_status: ReviewModerationStatus | null;
+  department: string;
+  academic_year: string;
+  category: ReviewCategory;
+  rating: number;
+  moderation_note: string | null;
+  actor_user_id: string | null;
+  created_at: string;
+}
+
+function mapPublicRow(row: RawPublicReviewRow): PublicReview {
+  return {
+    id: row.id,
+    department: row.department,
+    academicYear: row.academic_year,
+    category: row.category,
+    rating: row.rating as 1 | 2 | 3 | 4 | 5,
+    feedback: row.feedback,
+    createdAt: row.created_at,
+  };
+}
+
+function mapAdminRow(row: RawAdminReviewRow): AdminReview {
+  return {
+    ...mapPublicRow(row),
+    status: row.status,
+    moderationNote: row.moderation_note,
+    moderatedBy: row.moderated_by,
+    moderatedAt: row.moderated_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapAuditRow(row: RawAuditRow): ModerationAuditEntry {
+  return {
+    id: row.id,
+    reviewId: row.review_id,
+    action: row.action,
+    previousStatus: row.previous_status,
+    newStatus: row.new_status,
+    department: row.department,
+    academicYear: row.academic_year,
+    category: row.category,
+    rating: row.rating,
+    moderationNote: row.moderation_note,
+    actorUserId: row.actor_user_id,
+    createdAt: row.created_at,
+  };
+}
+
+export const reviewService = {
+  isConfigured(): boolean {
+    return isSupabaseConfigured && Boolean(supabase);
+  },
+
+  async listPublishedReviews(options: ReviewQueryOptions = {}): Promise<PublicReview[]> {
+    if (!supabase) return [];
+
+    const { category = 'All', sortBy = 'newest', limit = 50, offset = 0 } = options;
+
+    // Select ONLY the 7 safe public columns granted to anon/authenticated
+    let query = supabase
+      .from('reviews')
+      .select('id, department, academic_year, category, rating, feedback, created_at')
+      .range(offset, offset + limit - 1);
+
+    if (category !== 'All') {
+      query = query.eq('category', category);
+    }
+
+    if (sortBy === 'highest') {
+      query = query.order('rating', { ascending: false }).order('created_at', { ascending: false });
+    } else if (sortBy === 'lowest') {
+      query = query.order('rating', { ascending: true }).order('created_at', { ascending: false });
+    } else {
+      query = query.order('created_at', { ascending: false });
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      throw new Error('Unable to load approved reviews right now. Please try again shortly.');
+    }
+
+    return ((data ?? []) as RawPublicReviewRow[]).map(mapPublicRow);
+  },
+
+  async getApprovedStats(): Promise<ReviewStats> {
+    if (!supabase) {
+      return { publishedCount: 0, averageRating: null };
+    }
+
+    const { data, error } = await supabase.rpc('get_approved_review_stats');
+    if (error) {
+      throw new Error('Unable to load review statistics right now.');
+    }
+
+    const row = Array.isArray(data) ? data[0] : data;
+    return {
+      publishedCount: Number(row?.published_count ?? 0),
+      averageRating:
+        row?.average_rating === null || row?.average_rating === undefined
+          ? null
+          : Number(row.average_rating),
+    };
+  },
+
+  async submitAnonymousReview(input: ReviewSubmissionInput): Promise<ReviewSubmissionResult> {
+    const endpoint = getSubmitReviewEndpoint();
+    const publishableKey = getSupabasePublishableKey();
+
+    if (!endpoint || !publishableKey) {
+      return {
+        ok: false,
+        error: 'Review submission is not configured in this environment yet.',
+      };
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: publishableKey,
+        },
+        body: JSON.stringify({
+          department: input.department,
+          academicYear: input.academicYear,
+          category: input.category,
+          rating: input.rating,
+          feedback: input.feedback,
+          turnstileToken: input.turnstileToken,
+          website: input.website ?? '',
+        }),
+      });
+    } catch {
+      return {
+        ok: false,
+        error:
+          'Could not reach the submission service. Please check your internet connection and try again.',
+      };
+    }
+
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await response.json()) as Record<string, unknown>;
+    } catch {
+      // Non-JSON error response (e.g. 404 before Edge Function is deployed)
+    }
+
+    const retryHeader = Number(response.headers.get('Retry-After') ?? '0');
+
+    if (!response.ok || body.ok !== true) {
+      if (response.status === 404) {
+        return {
+          ok: false,
+          code: 'function_not_deployed',
+          error:
+            'The feedback submission service is not deployed yet. Please check back once activation is complete.',
+        };
+      }
+      return {
+        ok: false,
+        code: typeof body.code === 'string' ? body.code : undefined,
+        retryAfterSeconds:
+          Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader : undefined,
+        error:
+          typeof body.error === 'string'
+            ? body.error
+            : 'Your feedback could not be submitted right now. Please try again later.',
+      };
+    }
+
+    return {
+      ok: true,
+      id: typeof body.id === 'string' ? body.id : undefined,
+      status: 'pending',
+      message:
+        typeof body.message === 'string'
+          ? body.message
+          : 'Thank you. Your anonymous feedback has been submitted for moderation and will appear publicly only after approval.',
+    };
+  },
+
+  // -------------------------------------------------------------------------
+  // Administrator Authentication & Moderation RPCs
+  // -------------------------------------------------------------------------
+
+  async getSession(): Promise<Session | null> {
+    if (!supabase) return null;
+    const { data, error } = await supabase.auth.getSession();
+    if (error) return null;
+    return data.session ?? null;
+  },
+
+  async signInAdmin(email: string, password: string): Promise<{ ok: boolean; error?: string }> {
+    const client = getSupabaseClient();
+    const { error } = await client.auth.signInWithPassword({ email: email.trim(), password });
+    if (error) {
+      return { ok: false, error: 'Invalid email or password.' };
+    }
+    const isAdmin = await this.checkAdminAccess();
+    if (!isAdmin) {
+      await client.auth.signOut();
+      return {
+        ok: false,
+        error: 'Forbidden: this account is not authorized as a review administrator.',
+      };
+    }
+    return { ok: true };
+  },
+
+  async signOutAdmin(): Promise<void> {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+  },
+
+  async checkAdminAccess(): Promise<boolean> {
+    if (!supabase) return false;
+    const { data, error } = await supabase.rpc('admin_check_access');
+    if (error) return false;
+    return data === true;
+  },
+
+  async adminListReviews(
+    status: ReviewModerationStatus | 'all' = 'pending',
+    limit = 50,
+    offset = 0
+  ): Promise<AdminReview[]> {
+    const client = getSupabaseClient();
+    const { data, error } = await client.rpc('admin_list_reviews', {
+      p_status: status === 'all' ? null : status,
+      p_limit: limit,
+      p_offset: offset,
+    });
+    if (error) {
+      throw new Error(
+        error.code === '42501'
+          ? 'Forbidden: administrator access required.'
+          : 'Unable to load reviews for moderation.'
+      );
+    }
+    return ((data ?? []) as RawAdminReviewRow[]).map(mapAdminRow);
+  },
+
+  async adminApproveReview(reviewId: string, moderationNote?: string): Promise<void> {
+    const client = getSupabaseClient();
+    const { error } = await client.rpc('admin_approve_review', {
+      p_review_id: reviewId,
+      p_moderation_note: moderationNote?.trim() || null,
+    });
+    if (error) {
+      throw new Error(
+        error.code === '42501'
+          ? 'Forbidden: administrator access required.'
+          : error.code === 'P0002'
+          ? 'Review not found.'
+          : 'Could not approve this review.'
+      );
+    }
+  },
+
+  async adminRejectReview(reviewId: string, moderationNote?: string): Promise<void> {
+    const client = getSupabaseClient();
+    const { error } = await client.rpc('admin_reject_review', {
+      p_review_id: reviewId,
+      p_moderation_note: moderationNote?.trim() || null,
+    });
+    if (error) {
+      throw new Error(
+        error.code === '42501'
+          ? 'Forbidden: administrator access required.'
+          : error.code === 'P0002'
+          ? 'Review not found.'
+          : 'Could not reject this review.'
+      );
+    }
+  },
+
+  async adminDeleteReview(reviewId: string, moderationNote?: string): Promise<void> {
+    const client = getSupabaseClient();
+    const { error } = await client.rpc('admin_delete_review', {
+      p_review_id: reviewId,
+      p_moderation_note: moderationNote?.trim() || null,
+    });
+    if (error) {
+      throw new Error(
+        error.code === '42501'
+          ? 'Forbidden: administrator access required.'
+          : error.code === 'P0002'
+          ? 'Review not found.'
+          : 'Could not delete this review.'
+      );
+    }
+  },
+
+  async adminListAuditLog(limit = 100, offset = 0): Promise<ModerationAuditEntry[]> {
+    const client = getSupabaseClient();
+    const { data, error } = await client.rpc('admin_list_moderation_audit_log', {
+      p_limit: limit,
+      p_offset: offset,
+    });
+    if (error) {
+      throw new Error(
+        error.code === '42501'
+          ? 'Forbidden: administrator access required.'
+          : 'Unable to load moderation audit history.'
+      );
+    }
+    return ((data ?? []) as RawAuditRow[]).map(mapAuditRow);
+  },
+};

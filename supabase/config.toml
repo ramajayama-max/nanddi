@@ -1,0 +1,9 @@
+# Supabase project configuration (version-controlled reference)
+# NOTE: No secrets or API keys belong in this file.
+
+[functions.submit-review]
+# Students submit anonymous reviews without registering or logging in.
+# Security is enforced inside the function via Origin check, Cloudflare
+# Turnstile verification, strict allowlist validation, and atomic DB-backed
+# rate limiting via service_role RPC.
+verify_jwt = false

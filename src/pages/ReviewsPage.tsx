@@ -1,267 +1,394 @@
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Star,
-  ShieldAlert,
-  Trash2,
-  Database,
-  CheckCircle2,
+  ShieldCheck,
   MessageSquareText,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
   Lock,
   Info,
 } from 'lucide-react';
 import { PageHero } from '../components/PageHero';
+import { TurnstileWidget } from '../components/TurnstileWidget';
 import {
+  ACADEMIC_YEARS,
+  MAX_FEEDBACK_LENGTH,
   MEC_DEPARTMENTS,
+  MIN_FEEDBACK_LENGTH,
+  PublicReview,
   REVIEW_CATEGORIES,
   ReviewCategory,
+  ReviewStats,
   reviewService,
-  StudentReview,
 } from '../services/reviewService';
+import { isTurnstileConfigured } from '../lib/supabase';
 import { usePageMeta } from '../components/usePageMeta';
 
 export function ReviewsPage() {
   usePageMeta(
     'Student Experiences & Reviews',
-    'Static student review and feedback interface designed for future moderated backend integration (PostgreSQL / Supabase / Neon / REST API). Zero fabricated reviews.'
+    'Anonymous student feedback and moderated reviews for the PALS, Naandi Foundation, and Mahindra Pride Classroom programme at Muthayammal Engineering College.'
   );
 
-  const [published, setPublished] = useState<StudentReview[]>([]);
-  const [drafts, setDrafts] = useState<StudentReview[]>([]);
+  const [reviews, setReviews] = useState<PublicReview[]>([]);
+  const [stats, setStats] = useState<ReviewStats>({ publishedCount: 0, averageRating: null });
+  const [loadingList, setLoadingList] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
   const [filterCat, setFilterCat] = useState<'All' | ReviewCategory>('All');
+  const [sortBy, setSortBy] = useState<'newest' | 'highest' | 'lowest'>('newest');
 
-  // Form state
-  const [name, setName] = useState('');
-  const [isAnonymous, setIsAnonymous] = useState(false);
+  // Form state (strictly anonymous — no name, no login, no consent checkbox)
   const [department, setDepartment] = useState(MEC_DEPARTMENTS[2]);
-  const [academicYear, setAcademicYear] = useState('III Year');
+  const [academicYear, setAcademicYear] = useState(ACADEMIC_YEARS[2]);
   const [category, setCategory] = useState<ReviewCategory>('Overall Event Experience');
   const [rating, setRating] = useState<1 | 2 | 3 | 4 | 5>(4);
   const [feedback, setFeedback] = useState('');
-  const [consent, setConsent] = useState(false);
-  const [formNotice, setFormNotice] = useState<{ type: 'error' | 'draft'; text: string } | null>(null);
+  const [website, setWebsite] = useState(''); // invisible honeypot
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const [formNotice, setFormNotice] = useState<{
+    type: 'error' | 'success';
+    text: string;
+  } | null>(null);
+
+  const configured = reviewService.isConfigured();
+
+  const loadData = useCallback(async () => {
+    if (!configured) {
+      setLoadingList(false);
+      setListError(null);
+      return;
+    }
+
+    setLoadingList(true);
+    setListError(null);
+    try {
+      const [rows, agg] = await Promise.all([
+        reviewService.listPublishedReviews({ category: filterCat, sortBy, limit: 50 }),
+        reviewService.getApprovedStats(),
+      ]);
+      setReviews(rows);
+      setStats(agg);
+    } catch (err) {
+      setListError(
+        err instanceof Error
+          ? err.message
+          : 'Approved reviews are temporarily unavailable. Please try again later.'
+      );
+    } finally {
+      setLoadingList(false);
+    }
+  }, [configured, filterCat, sortBy]);
 
   useEffect(() => {
-    reviewService.listPublishedReviews().then(setPublished);
-    setDrafts(reviewService.listLocalDrafts());
-  }, []);
+    loadData();
+  }, [loadData]);
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!feedback.trim() || feedback.trim().length < 15) {
+    setFormNotice(null);
+
+    const trimmed = feedback.trim();
+    if (trimmed.length < MIN_FEEDBACK_LENGTH) {
       setFormNotice({
         type: 'error',
-        text: 'Please write at least 15 characters of feedback before saving a local draft preview.',
+        text: `Please write at least ${MIN_FEEDBACK_LENGTH} characters of feedback.`,
       });
       return;
     }
-    if (!consent) {
+    if (trimmed.length > MAX_FEEDBACK_LENGTH) {
       setFormNotice({
         type: 'error',
-        text: 'Please tick the consent checkbox acknowledging this is a local-only draft preview.',
+        text: `Feedback must be ${MAX_FEEDBACK_LENGTH} characters or fewer.`,
       });
       return;
     }
-    const saved = reviewService.saveLocalDraft({
-      name,
-      isAnonymous,
-      department,
-      academicYear,
-      category,
-      rating,
-      feedback,
-      consentGiven: consent,
-    });
-    setDrafts((prev) => [saved, ...prev]);
-    setName('');
-    setFeedback('');
-    setConsent(false);
-    setFormNotice({
-      type: 'draft',
-      text: 'Saved as a LOCAL DRAFT on this device only (browser localStorage). It has NOT been submitted to a server, reviewed, or published publicly.',
-    });
-  };
+    if (!turnstileToken) {
+      setFormNotice({
+        type: 'error',
+        text: 'Please complete the CAPTCHA verification before submitting.',
+      });
+      return;
+    }
 
-  const handleDeleteDraft = (id: string) => {
-    reviewService.deleteLocalDraft(id);
-    setDrafts((prev) => prev.filter((d) => d.id !== id));
-  };
+    setSubmitting(true);
+    try {
+      const result = await reviewService.submitAnonymousReview({
+        department,
+        academicYear,
+        category,
+        rating,
+        feedback: trimmed,
+        turnstileToken,
+        website,
+      });
 
-  const visibleDrafts =
-    filterCat === 'All' ? drafts : drafts.filter((d) => d.category === filterCat);
+      if (!result.ok) {
+        setFormNotice({
+          type: 'error',
+          text: result.error ?? 'Could not submit feedback. Please try again.',
+        });
+        setTurnstileResetKey((k) => k + 1);
+        return;
+      }
+
+      setFeedback('');
+      setWebsite('');
+      setRating(4);
+      setTurnstileResetKey((k) => k + 1);
+      setFormNotice({
+        type: 'success',
+        text:
+          result.message ??
+          'Thank you. Your anonymous feedback has been submitted for moderation and will appear publicly only after approval.',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <div>
       <PageHero
         eyebrow="Student Corner"
         title="Student Experiences & Reviews"
-        subtitle="A static, honest review interface prepared for future moderated backend integration. Zero reviews are fabricated."
+        subtitle="Anonymous, moderated student feedback. Only reviews approved by a portal administrator are published publicly — no student account or login is required."
         breadcrumbs={[
           { label: 'Student Corner' },
           { label: 'Reviews & Feedback' },
         ]}
-        badgeText="Static Phase · No Backend Connected"
+        badgeText="Anonymous · Moderated"
       />
 
       <div className="mx-auto max-w-7xl px-4 py-12 sm:px-6 lg:px-8 space-y-12">
-        {/* Static Phase Banner */}
-        <div className="rounded-xl border border-amber-200 bg-gold-50 p-5 flex items-start gap-3 text-sm text-amber-950">
-          <ShieldAlert className="h-5 w-5 shrink-0 text-amber-700 mt-0.5" aria-hidden="true" />
-          <div>
-            <strong>Static Development Phase:</strong> Public review submission, moderation, and storage are <em>not yet active</em>. No database or backend endpoint is connected in this release, and no fake success messages are shown. You may optionally save a <strong>local draft preview</strong> in your browser’s localStorage — it stays strictly on this device and is never published publicly.
+        {/* Aggregate Stats Strip */}
+        <section className="grid gap-4 sm:grid-cols-3">
+          <div className="rounded-xl border border-slate-200 bg-white p-5">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Approved Reviews
+            </div>
+            <div className="mt-1 font-display text-3xl font-semibold text-navy-900">
+              {loadingList ? '—' : stats.publishedCount}
+            </div>
+            <div className="mt-0.5 text-xs text-slate-500">Publicly published after moderation</div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Average Rating
+            </div>
+            <div className="mt-1 flex items-center gap-2">
+              <span className="font-display text-3xl font-semibold text-navy-900">
+                {loadingList
+                  ? '—'
+                  : stats.averageRating !== null
+                  ? stats.averageRating.toFixed(1)
+                  : 'N/A'}
+              </span>
+              {!loadingList && stats.averageRating !== null && (
+                <Star className="h-5 w-5 fill-gold-500 text-gold-500" aria-hidden="true" />
+              )}
+            </div>
+            <div className="mt-0.5 text-xs text-slate-500">Out of 5 (approved submissions only)</div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5">
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Privacy Model
+            </div>
+            <div className="mt-1 font-display text-xl font-semibold text-navy-900">
+              100% Anonymous
+            </div>
+            <div className="mt-0.5 text-xs text-slate-500">
+              No student login, name, or email collected
+            </div>
+          </div>
+        </section>
+
+        {/* Category Filter & Sort Controls */}
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap gap-2">
+            {(['All', ...REVIEW_CATEGORIES] as const).map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setFilterCat(cat)}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                  filterCat === cat
+                    ? 'bg-navy-900 text-white'
+                    : 'bg-white text-slate-700 border border-slate-200 hover:border-navy-600/40'
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label htmlFor="review-sort" className="text-xs font-semibold text-slate-600">
+              Sort by
+            </label>
+            <select
+              id="review-sort"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'newest' | 'highest' | 'lowest')}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-navy-900 focus:border-navy-700 focus:outline-none"
+            >
+              <option value="newest">Newest first</option>
+              <option value="highest">Highest rating</option>
+              <option value="lowest">Lowest rating</option>
+            </select>
           </div>
         </div>
 
-        {/* Category Filter Strip */}
-        <div className="flex flex-wrap gap-2">
-          {(['All', ...REVIEW_CATEGORIES] as const).map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              onClick={() => setFilterCat(cat)}
-              className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                filterCat === cat
-                  ? 'bg-navy-900 text-white'
-                  : 'bg-white text-slate-700 border border-slate-200 hover:border-navy-600/40'
-              }`}
-            >
-              {cat}
-            </button>
-          ))}
-        </div>
-
-        {/* Published Reviews Empty State */}
+        {/* Public Approved Reviews */}
         <section className="space-y-4">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="font-display text-2xl font-semibold text-navy-900">Published Reviews</h2>
-            <span className="text-xs font-semibold text-slate-500">0 verified reviews published</span>
+            <h2 className="font-display text-2xl font-semibold text-navy-900">
+              Published Reviews
+            </h2>
+            <span className="text-xs font-semibold text-slate-500">
+              {loadingList ? 'Loading…' : `${reviews.length} shown`}
+            </span>
           </div>
 
-          {published.length === 0 && (
+          {!configured && (
+            <div className="rounded-xl border border-amber-200 bg-gold-50 p-4 text-sm text-amber-950 flex items-start gap-2.5">
+              <AlertCircle className="h-5 w-5 shrink-0 text-amber-700 mt-0.5" aria-hidden="true" />
+              <span>
+                The reviews database is not configured in this environment yet. Once connected, approved anonymous reviews will appear here.
+              </span>
+            </div>
+          )}
+
+          {loadingList && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-12 flex items-center justify-center gap-2 text-sm text-slate-600">
+              <Loader2 className="h-5 w-5 animate-spin text-navy-700" aria-hidden="true" />
+              Loading approved reviews…
+            </div>
+          )}
+
+          {!loadingList && listError && (
+            <div className="rounded-xl border border-amber-200 bg-gold-50 p-5 flex items-start gap-3 text-sm text-amber-950">
+              <AlertCircle className="h-5 w-5 shrink-0 text-amber-700 mt-0.5" aria-hidden="true" />
+              <div className="space-y-2">
+                <p>{listError}</p>
+                <button
+                  type="button"
+                  onClick={loadData}
+                  className="text-xs font-bold underline underline-offset-2 cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!loadingList && !listError && reviews.length === 0 && (
             <div className="rounded-2xl border-2 border-dashed border-slate-300 bg-white p-12 text-center">
               <MessageSquareText className="mx-auto h-9 w-9 text-slate-300" aria-hidden="true" />
               <p className="mt-4 font-display text-2xl font-medium text-navy-900">
-                No student reviews have been published yet.
+                {filterCat === 'All'
+                  ? 'No student reviews have been published yet.'
+                  : `No approved reviews in "${filterCat}" yet.`}
               </p>
               <p className="mx-auto mt-2 max-w-xl text-sm text-slate-600">
-                Real feedback about Naandi Foundation, Mahindra Pride Classroom, PALS, programme trainers, teaching methodology, and overall event experience will appear here after backend moderation and student verification are activated.
+                Submitted feedback is anonymous and enters a moderation queue. Approved reviews are labelled “Approved” once reviewed by a portal administrator.
               </p>
             </div>
           )}
-        </section>
 
-        {/* Local On-Device Drafts (only visible if user saved one) */}
-        {visibleDrafts.length > 0 && (
-          <section className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-display text-xl font-semibold text-navy-900">
-                  Your Local Draft Previews (This Device Only)
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Stored in browser localStorage — NOT submitted publicly or visible to other visitors.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  reviewService.clearLocalDrafts();
-                  setDrafts([]);
-                }}
-                className="text-xs font-semibold text-rose-700 hover:underline cursor-pointer"
-              >
-                Clear all local drafts
-              </button>
-            </div>
+          {!loadingList && !listError && reviews.length > 0 && (
             <div className="grid gap-4 md:grid-cols-2">
-              {visibleDrafts.map((d) => (
-                <article key={d.id} className="rounded-xl border border-amber-300 bg-amber-50/40 p-5 space-y-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="font-semibold text-navy-900">{d.displayName}</div>
-                      <div className="text-xs text-slate-600">
-                        {d.department} · {d.academicYear}
+              {reviews.map((r) => (
+                <article
+                  key={r.id}
+                  className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4"
+                >
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-navy-900">Anonymous Student</div>
+                        <div className="text-xs text-slate-500">
+                          {r.department} · {r.academicYear}
+                        </div>
+                      </div>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800 ring-1 ring-emerald-200">
+                        <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                        Approved
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="rounded-md bg-navy-50 px-2.5 py-0.5 text-xs font-medium text-navy-800">
+                        {r.category}
+                      </span>
+                      <div
+                        className="flex items-center gap-0.5"
+                        aria-label={`Rated ${r.rating} out of 5 stars`}
+                      >
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <Star
+                            key={n}
+                            className={`h-4 w-4 ${
+                              n <= r.rating ? 'fill-gold-500 text-gold-500' : 'text-slate-300'
+                            }`}
+                          />
+                        ))}
                       </div>
                     </div>
-                    <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-900">
-                      Local Draft Only
-                    </span>
+
+                    <p className="text-sm leading-relaxed text-slate-700 whitespace-pre-wrap break-words">
+                      {r.feedback}
+                    </p>
                   </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="rounded-md bg-white px-2 py-0.5 text-xs font-medium text-navy-800 border border-slate-200">
-                      {d.category}
+
+                  <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                    <span>
+                      {new Date(r.createdAt).toLocaleDateString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        year: 'numeric',
+                      })}
                     </span>
-                    <div className="flex items-center gap-0.5" aria-label={`Rated ${d.rating} out of 5 stars`}>
-                      {[1, 2, 3, 4, 5].map((n) => (
-                        <Star
-                          key={n}
-                          className={`h-4 w-4 ${n <= d.rating ? 'fill-gold-500 text-gold-500' : 'text-slate-300'}`}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                  <p className="text-sm leading-relaxed text-slate-700">{d.feedback}</p>
-                  <div className="flex items-center justify-between pt-2 border-t border-amber-200/60 text-xs text-slate-500">
-                    <span>{new Date(d.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteDraft(d.id)}
-                      className="inline-flex items-center gap-1 font-semibold text-rose-700 hover:underline cursor-pointer"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      Delete draft
-                    </button>
+                    <span>Anonymous submission</span>
                   </div>
                 </article>
               ))}
             </div>
-          </section>
-        )}
+          )}
+        </section>
 
-        {/* Review Submission UI */}
+        {/* Anonymous Submission Form */}
         <section id="submit-feedback" className="grid gap-8 lg:grid-cols-12 scroll-mt-24">
           <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-7 sm:p-8">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-2xl font-semibold text-navy-900">
-                Feedback Form Preview
+                Submit Anonymous Feedback
               </h2>
-              <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-3 py-1 text-[11px] font-semibold text-slate-700">
-                <Lock className="h-3 w-3" aria-hidden="true" />
-                Local Preview Only
+              <span className="inline-flex items-center gap-1 rounded-full bg-navy-50 px-3 py-1 text-[11px] font-semibold text-navy-800">
+                <Lock className="h-3 w-3 text-gold-600" aria-hidden="true" />
+                No Login Required
               </span>
             </div>
-            <p className="mt-2 text-sm text-slate-600">
-              This form previews how students will submit feedback once the backend is activated. Saving below writes only to your browser’s local storage.
-            </p>
 
-            <form onSubmit={handleSubmit} className="mt-6 space-y-5">
-              <div className="flex items-center gap-2.5 rounded-lg bg-slate-50 p-3 border border-slate-200">
+            <form onSubmit={handleSubmit} className="mt-6 space-y-5" noValidate>
+              {/* Invisible honeypot field for basic bots */}
+              <div className="hidden" aria-hidden="true">
+                <label htmlFor="website-hp">Leave this field empty</label>
                 <input
-                  id="anonymous-toggle"
-                  type="checkbox"
-                  checked={isAnonymous}
-                  onChange={(e) => setIsAnonymous(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 text-navy-900"
+                  id="website-hp"
+                  type="text"
+                  name="website"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  value={website}
+                  onChange={(e) => setWebsite(e.target.value)}
                 />
-                <label htmlFor="anonymous-toggle" className="text-sm font-medium text-navy-900 cursor-pointer">
-                  Submit anonymously (hide my name on preview card)
-                </label>
               </div>
-
-              {!isAnonymous && (
-                <div>
-                  <label htmlFor="student-name" className="block text-sm font-semibold text-navy-900">
-                    Display Name <span className="font-normal text-slate-400">(optional)</span>
-                  </label>
-                  <input
-                    id="student-name"
-                    type="text"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="e.g. Ananya R."
-                    className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none"
-                  />
-                </div>
-              )}
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
@@ -272,7 +399,8 @@ export function ReviewsPage() {
                     id="student-dept"
                     value={department}
                     onChange={(e) => setDepartment(e.target.value)}
-                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none"
+                    disabled={submitting}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none disabled:opacity-60"
                   >
                     {MEC_DEPARTMENTS.map((dept) => (
                       <option key={dept} value={dept}>
@@ -290,9 +418,10 @@ export function ReviewsPage() {
                     id="student-year"
                     value={academicYear}
                     onChange={(e) => setAcademicYear(e.target.value)}
-                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none"
+                    disabled={submitting}
+                    className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none disabled:opacity-60"
                   >
-                    {['I Year', 'II Year', 'III Year', 'IV Year', 'PG / Alumni'].map((yr) => (
+                    {ACADEMIC_YEARS.map((yr) => (
                       <option key={yr} value={yr}>
                         {yr}
                       </option>
@@ -309,7 +438,8 @@ export function ReviewsPage() {
                   id="review-category"
                   value={category}
                   onChange={(e) => setCategory(e.target.value as ReviewCategory)}
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none"
+                  disabled={submitting}
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none disabled:opacity-60"
                 >
                   {REVIEW_CATEGORIES.map((c) => (
                     <option key={c} value={c}>
@@ -326,12 +456,15 @@ export function ReviewsPage() {
                     <button
                       key={n}
                       type="button"
+                      disabled={submitting}
                       aria-label={`Rate ${n} star${n > 1 ? 's' : ''}`}
                       onClick={() => setRating(n)}
-                      className="rounded-md p-1 transition-transform hover:scale-110 cursor-pointer"
+                      className="rounded-md p-1 transition-transform hover:scale-110 cursor-pointer disabled:opacity-60"
                     >
                       <Star
-                        className={`h-7 w-7 ${n <= rating ? 'fill-gold-500 text-gold-500' : 'text-slate-300'}`}
+                        className={`h-7 w-7 ${
+                          n <= rating ? 'fill-gold-500 text-gold-500' : 'text-slate-300'
+                        }`}
                       />
                     </button>
                   ))}
@@ -340,86 +473,120 @@ export function ReviewsPage() {
               </div>
 
               <div>
-                <label htmlFor="review-feedback" className="block text-sm font-semibold text-navy-900">
-                  Written Feedback
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="review-feedback" className="block text-sm font-semibold text-navy-900">
+                    Written Feedback
+                  </label>
+                  <span
+                    className={`text-xs ${
+                      feedback.trim().length < MIN_FEEDBACK_LENGTH
+                        ? 'text-slate-400'
+                        : feedback.trim().length > MAX_FEEDBACK_LENGTH
+                        ? 'text-rose-700 font-semibold'
+                        : 'text-emerald-700 font-medium'
+                    }`}
+                  >
+                    {feedback.trim().length} / {MAX_FEEDBACK_LENGTH}
+                  </span>
+                </div>
                 <textarea
                   id="review-feedback"
                   rows={4}
+                  maxLength={MAX_FEEDBACK_LENGTH}
                   value={feedback}
                   onChange={(e) => setFeedback(e.target.value)}
-                  placeholder="Share honest, constructive thoughts on what worked well and what could be improved..."
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none"
+                  disabled={submitting}
+                  placeholder="Share honest, constructive feedback (15–2,000 characters). Please do not include phone numbers, emails, or personal identifiers."
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none disabled:opacity-60"
                 />
               </div>
 
-              <div className="flex items-start gap-2.5">
-                <input
-                  id="consent-check"
-                  type="checkbox"
-                  checked={consent}
-                  onChange={(e) => setConsent(e.target.checked)}
-                  className="mt-1 h-4 w-4 rounded border-slate-300 text-navy-900"
+              {/* Cloudflare Turnstile CAPTCHA */}
+              <div>
+                <span className="block text-sm font-semibold text-navy-900 mb-2">
+                  Verification
+                </span>
+                <TurnstileWidget
+                  action="submit_review"
+                  resetKey={turnstileResetKey}
+                  onToken={setTurnstileToken}
                 />
-                <label htmlFor="consent-check" className="text-xs leading-relaxed text-slate-600 cursor-pointer">
-                  I understand this website is currently static: saving this form stores a local preview <strong>only on this device</strong> and does not submit or publish anything online.
-                </label>
               </div>
 
               {formNotice && (
                 <div
                   role="status"
-                  className={`rounded-lg p-3.5 text-xs font-medium ${
+                  className={`rounded-lg p-3.5 text-xs font-medium flex items-start gap-2 ${
                     formNotice.type === 'error'
                       ? 'bg-rose-50 text-rose-800 border border-rose-200'
-                      : 'bg-amber-50 text-amber-950 border border-amber-300'
+                      : 'bg-emerald-50 text-emerald-900 border border-emerald-200'
                   }`}
                 >
-                  {formNotice.text}
+                  {formNotice.type === 'error' ? (
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  )}
+                  <span>{formNotice.text}</span>
                 </div>
               )}
 
               <button
                 type="submit"
-                className="w-full rounded-lg bg-navy-900 px-5 py-3 text-sm font-bold text-white transition-colors hover:bg-navy-800 cursor-pointer"
+                disabled={submitting || !configured || !isTurnstileConfigured}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-navy-900 px-5 py-3 text-sm font-bold text-white transition-colors hover:bg-navy-800 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                Save Local Draft Preview (Not Submitted Online)
+                {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                {submitting ? 'Submitting Feedback…' : 'Submit Anonymous Feedback'}
               </button>
             </form>
           </div>
 
-          {/* Future Backend Architecture Card */}
+          {/* Privacy & Moderation Info Panel */}
           <div className="lg:col-span-5 space-y-5">
             <div className="rounded-2xl bg-navy-900 p-7 text-white space-y-4">
               <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-gold-400">
-                <Database className="h-4 w-4" aria-hidden="true" />
-                Future Backend Architecture
+                <Info className="h-4 w-4" aria-hidden="true" />
+                Privacy &amp; Moderation Notice
               </div>
-              <h3 className="font-display text-2xl font-semibold text-white">Ready to Connect Later</h3>
-              <p className="text-sm leading-relaxed text-slate-300">
-                All review calls are isolated behind <code className="rounded bg-white/10 px-1.5 py-0.5 text-xs text-amber-200">src/services/reviewService.ts</code>. When ready, a backend using <strong>PostgreSQL, Supabase, Neon, or a REST API</strong> can replace the static adapter without rebuilding the UI.
-              </p>
-              <ul className="space-y-2 text-xs text-slate-200">
-                {[
-                  'Moderated student review submissions',
-                  'Admin approval queue (pending → published)',
-                  'Edit & delete workflows with audit history',
-                  'Spam prevention & rate limiting',
-                  'Verified student account option (college email)',
-                  'Aggregated star-rating calculations',
-                  'Category filtering, sorting & anonymous toggle',
-                ].map((item) => (
-                  <li key={item} className="flex gap-2">
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-gold-400 mt-0.5" aria-hidden="true" />
-                    <span>{item}</span>
-                  </li>
-                ))}
+              <h3 className="font-display text-2xl font-semibold text-white">
+                How Submissions Work
+              </h3>
+              <ul className="space-y-3 text-xs leading-relaxed text-slate-200">
+                <li className="flex gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-gold-400 mt-0.5" aria-hidden="true" />
+                  <span>
+                    <strong>Strictly anonymous:</strong> No name, email, roll number, or student login is collected or published.
+                  </span>
+                </li>
+                <li className="flex gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-gold-400 mt-0.5" aria-hidden="true" />
+                  <span>
+                    <strong>Moderated before publication:</strong> Every submission starts as <em>pending</em> and appears publicly only after administrator approval. Approved submissions are labelled <strong>“Approved”</strong> — they are not represented as identity-verified students.
+                  </span>
+                </li>
+                <li className="flex gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-gold-400 mt-0.5" aria-hidden="true" />
+                  <span>
+                    <strong>Abuse &amp; spam protection:</strong> Submissions use server-verified Cloudflare Turnstile, duplicate checks, and temporary non-reversible HMAC-hashed rate-limit records (raw IP addresses are never stored).
+                  </span>
+                </li>
+                <li className="flex gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-gold-400 mt-0.5" aria-hidden="true" />
+                  <span>
+                    <strong>Please protect your privacy:</strong> Do not paste personal contact details inside your written feedback.
+                  </span>
+                </li>
               </ul>
-              <div className="rounded-lg bg-white/5 p-3.5 text-[11px] leading-relaxed text-slate-300 ring-1 ring-white/10 flex gap-2">
-                <Info className="h-4 w-4 shrink-0 text-gold-400 mt-0.5" aria-hidden="true" />
-                <span>
-                  Security practice: No administrator credentials, API secrets, or database connection strings exist anywhere in frontend source code.
-                </span>
+
+              <div className="pt-4 border-t border-white/10 text-xs text-slate-300 flex items-center justify-between gap-2">
+                <span>Portal administrator?</span>
+                <Link
+                  to="/admin/reviews"
+                  className="font-semibold text-amber-200 underline underline-offset-2 hover:text-white"
+                >
+                  Moderation Sign In →
+                </Link>
               </div>
             </div>
           </div>
