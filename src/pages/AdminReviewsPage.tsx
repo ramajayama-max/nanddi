@@ -127,6 +127,11 @@ export function AdminReviewsPage() {
     setActionNotice(null);
     try {
       await reviewService.adminApproveReview(id, notesById[id]);
+      setNotesById((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       setActionNotice('Review approved and published publicly.');
       await loadTabData();
     } catch (err) {
@@ -142,6 +147,11 @@ export function AdminReviewsPage() {
     setActionNotice(null);
     try {
       await reviewService.adminRejectReview(id, notesById[id]);
+      setNotesById((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       setActionNotice('Review marked as rejected (hidden from public view).');
       await loadTabData();
     } catch (err) {
@@ -161,6 +171,11 @@ export function AdminReviewsPage() {
     setActionNotice(null);
     try {
       await reviewService.adminDeleteReview(id, notesById[id]);
+      setNotesById((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       setActionNotice('Review deleted. Deletion event recorded in audit history.');
       await loadTabData();
     } catch (err) {
@@ -295,6 +310,7 @@ export function AdminReviewsPage() {
                   type="button"
                   onClick={() => {
                     setActionNotice(null);
+                    setDataError(null);
                     setActiveTab(tab.id);
                   }}
                   className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold transition-colors cursor-pointer ${
