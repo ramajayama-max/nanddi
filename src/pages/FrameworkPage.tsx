@@ -5,7 +5,6 @@ import {
   BookOpen,
   FileText,
   X,
-  Info,
   CheckCircle2,
   Lightbulb,
   Wrench,
@@ -126,29 +125,6 @@ export function FrameworkPage() {
             <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-full bg-emerald-600" />Additional Life Skills (8 hrs · 20%)</span>
           </div>
         </section>
-
-        {/* Source Verbatim Transparency Notice */}
-        <div className="rounded-xl border border-amber-200 bg-gold-50 p-5 flex items-start gap-3 text-sm leading-relaxed text-amber-950">
-          <Info className="h-5 w-5 shrink-0 text-amber-700 mt-0.5" aria-hidden="true" />
-          <div className="space-y-2">
-            <p>
-              <strong>Editorial Attribution Notice:</strong> {FRAMEWORK_META.disclaimer}
-            </p>
-            <details className="text-xs">
-              <summary className="cursor-pointer font-semibold underline underline-offset-2">
-                View the 4 truncated introductory objective lines from the supplied PDF
-              </summary>
-              <ul className="mt-2 list-disc list-inside space-y-1 text-amber-900">
-                {FRAMEWORK_META.truncatedIntroStatements.map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ul>
-              <p className="mt-1.5 italic">
-                Note: The right edge of the source PDF table clips these four lines; missing endings are intentionally left as ellipses rather than guessed.
-              </p>
-            </details>
-          </div>
-        </div>
 
         {/* Filter & Controls */}
         <div className="flex flex-wrap items-center justify-between gap-3">
