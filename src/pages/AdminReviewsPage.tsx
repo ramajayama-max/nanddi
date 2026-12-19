@@ -32,7 +32,7 @@ export function AdminReviewsPage() {
   const [authState, setAuthState] = useState<'checking' | 'signed_out' | 'forbidden' | 'admin'>(
     'checking'
   );
-  const [email, setEmail] = useState('');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -96,13 +96,13 @@ export function AdminReviewsPage() {
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
     setLoginError(null);
-    if (!email.trim() || !password) {
-      setLoginError('Please enter both administrator email and password.');
+    if (username.trim().toLowerCase() !== 'naandi_admin' || !password) {
+      setLoginError('Invalid username or password.');
       return;
     }
     setLoginBusy(true);
     try {
-      const res = await reviewService.signInAdmin(email, password);
+      const res = await reviewService.signInAdmin('naandi_admin@admin.nanddi.invalid', password);
       if (!res.ok) {
         setLoginError(res.error ?? 'Sign-in failed.');
         return;
@@ -228,7 +228,7 @@ export function AdminReviewsPage() {
                 <h2 className="font-display text-2xl font-semibold text-navy-900">
                   Administrator Sign In
                 </h2>
-                <p className="text-xs text-slate-500">Email &amp; password only — no self-registration</p>
+                <p className="text-xs text-slate-500">Username and password · restricted administrator access</p>
               </div>
             </div>
 
@@ -246,16 +246,18 @@ export function AdminReviewsPage() {
 
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
-                <label htmlFor="admin-email" className="block text-sm font-semibold text-navy-900">
-                  Admin Email
+                <label htmlFor="admin-username" className="block text-sm font-semibold text-navy-900">
+                  Username
                 </label>
                 <input
-                  id="admin-email"
-                  type="email"
-                  autoComplete="email"
+                  id="admin-username"
+                  type="text"
+                  autoComplete="username"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
                   className="mt-1.5 w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-navy-900 focus:border-navy-700 focus:outline-none"
                 />
               </div>
